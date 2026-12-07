@@ -1,0 +1,151 @@
+# Builds each day's flights.parquet from adsb.lol's globe_history release and
+# publishes it as release vYYYY-MM-DD, then refreshes manifest.json on the
+# `manifest` release. Daily: yesterday. Backfill: dispatch with from/to (at
+# most 250 days a run); days already released are skipped unless `force`.
+#
+# Optional mirror to Cloudflare R2: set secrets CLOUDFLARE_API_TOKEN and
+# CLOUDFLARE_ACCOUNT_ID and repository variable R2_BUCKET; each day then also
+# goes to r2://$R2_BUCKET/flights/date=YYYY-MM-DD/flights.parquet.
+name: build
+
+on:
+  schedule:
+    - cron: "30 5 * * *" # adsb.lol publishes the previous day around 03:30 UTC
+  workflow_dispatch:
+    inputs:
+      from:
+        description: First day (YYYY-MM-DD); empty = yesterday
+        required: false
+      to:
+        description: Last day (YYYY-MM-DD); empty = yesterday
+        required: false
+      force:
+        description: Rebuild days already released
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.event_name }}
+  cancel-in-progress: false
+
+env:
+  DUCKDB_VERSION: v1.5.5
+  WRANGLER_VERSION: 4.131.0
+
+jobs:
+  days:
+    runs-on: ubuntu-latest
+    outputs:
+      days: ${{ steps.days.outputs.days }}
+    steps:
+      - id: days
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM: ${{ inputs.from }}
+          TO: ${{ inputs.to }}
+          FORCE: ${{ inputs.force && '1' || '' }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 5000 --json tagName --jq '.[].tagName' > released.txt
+          python3 - >>"$GITHUB_OUTPUT" <<'PY'
+          import datetime as d, json, os
+          yesterday = d.date.today() - d.timedelta(days=1)
+          to = d.date.fromisoformat(os.environ["TO"]) if os.environ.get("TO") else yesterday
+          start = d.date.fromisoformat(os.environ["FROM"]) if os.environ.get("FROM") else to
+          if start > to or (to - start).days >= 250:
+              raise SystemExit(f"bad range {start}..{to} (at most 250 days a run)")
+          released = set(open("released.txt").read().split())
+          days = [str(start + d.timedelta(days=i)) for i in range((to - start).days + 1)]
+          if not os.environ.get("FORCE"):
+              days = [day for day in days if f"v{day}" not in released]
+          print("days=" + json.dumps(days))
+          PY
+
+  build:
+    needs: days
+    if: ${{ needs.days.outputs.days != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        day: ${{ fromJSON(needs.days.outputs.days) }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install DuckDB
+        run: |
+          curl -fsSL -o duckdb.zip "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-amd64.zip"
+          unzip -q duckdb.zip -d "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      - name: Build ${{ matrix.day }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pipeline/build_day.sh "${{ matrix.day }}" "$RUNNER_TEMP/out"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAY: ${{ matrix.day }}
+        run: |
+          dir="$RUNNER_TEMP/out/$DAY"
+          notes=$(python3 pipeline/notes.py "$dir/meta.json")
+          gh release delete "v$DAY" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "v$DAY" "$dir/flights.parquet" "$dir/meta.json" --repo "$GITHUB_REPOSITORY" --title "$DAY" --notes "$notes" --latest=false
+      - name: Mirror to R2
+        if: ${{ vars.R2_BUCKET != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DAY: ${{ matrix.day }}
+          BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          dir="$RUNNER_TEMP/out/$DAY"
+          for f in flights.parquet meta.json; do
+            npx -y "wrangler@$WRANGLER_VERSION" r2 object put "$BUCKET/flights/date=$DAY/$f" --file "$dir/$f" --remote
+          done
+
+  stitch:
+    needs: [days, build]
+    if: ${{ !cancelled() && needs.days.outputs.days != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install DuckDB
+        run: |
+          curl -fsSL -o duckdb.zip "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-amd64.zip"
+          unzip -q duckdb.zip -d "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      - name: Stitch flights across midnight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ needs.days.outputs.days }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          from=$(python3 -c 'import json,os; print(min(json.loads(os.environ["DAYS"])))')
+          to=$(python3 -c 'import json,os; print(max(json.loads(os.environ["DAYS"])))')
+          pipeline/stitch_range.sh "$from" "$to" "$RUNNER_TEMP/stitch"
+
+  manifest:
+    needs: [build, stitch]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Write manifest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 5000 --json tagName --jq '.[].tagName' |
+            python3 pipeline/manifest.py "$GITHUB_REPOSITORY" > manifest.json
+          gh release view manifest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create manifest --repo "$GITHUB_REPOSITORY" --title "manifest" --notes "Every released day and its file URL." --latest=false
+          gh release upload manifest manifest.json --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Mirror manifest to R2
+        if: ${{ vars.R2_BUCKET != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx -y "wrangler@$WRANGLER_VERSION" r2 object put "${{ vars.R2_BUCKET }}/manifest.json" --file manifest.json --remote
