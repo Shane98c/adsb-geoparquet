@@ -7,7 +7,7 @@ to_parquet.sql to write as GeoParquet.
 
 A flight is one airborne stretch of one aircraft: it starts where readsb
 marks a new leg, where the aircraft leaves the ground, or after a long gap
-low down (a landing nobody saw), and ends at the next such point. Each row
+low down (a landing out of receivers' view), and ends at the next such point. Each row
 says who flew it, what it called itself, where and when it took off and
 landed (as far as receivers saw), how it flew, a simplified line of its
 path, and where its full trace sits in the archive.
@@ -20,22 +20,36 @@ import csv
 import gzip
 import json
 import math
+import os
 import sys
 import tarfile
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
 
 # readsb trace point: [dt, lat, lon, alt_baro (ft | "ground" | null), gs (kt),
 # track, flags, vert_rate, details | null, source, alt_geom, geom_rate, ias, roll]
 FLAG_NEW_LEG = 2
+FLAG_ALT_GEOM = 8  # the point's altitude slot holds GNSS altitude, not barometric
 # dbFlags bits, from readsb's aircraft database
 DB_MILITARY, DB_INTERESTING, DB_PIA, DB_LADD = 1, 2, 4, 8
 
 LOW_FT = 5000  # an airborne point this low is near an airport
-# A gap this long between airborne points is a landing nobody saw when the
-# aircraft was low at both ends, or when it made less ground than this speed
-# over the gap (it stood somewhere); an ocean crossing out of coverage makes far more.
+# A gap this long between airborne points is a landing out of receivers' view
+# when the aircraft was low at both ends, or when it made less than
+# STOPPED_SHARE of its own recent speed over the gap and was climbing after it,
+# having been descending (or low) before it. An approach that goes on
+# descending, an ocean crossing out of coverage, or a slow aircraft flying on
+# out of view is one flight.
 GAP_S = 900
-STOPPED_KMH = 280
+STOPPED_SHARE = 0.5
+CLIMB_FPM = 300
+# A ground fix ends the flight before it as a landing only this soon after its
+# last airborne point and this near it; later or further, the flight was lost.
+LANDED_WITHIN_S = 900
+LANDED_KM = 40
+# Gaps longer than this between airborne points are kept as line vertices,
+# and the segment across one is marked unseen.
+COVERAGE_GAP_S = 300
 MIN_AIRBORNE_S = 120  # shorter airborne stretches are noise
 GROUND_BEFORE_S = 900  # a ground fix this close before takeoff marks where it left from
 AIRPORT_KM_GROUND = 6
@@ -117,8 +131,9 @@ def load_routes(path):
     return out
 
 
-def simplify(points, tolerance_km):
-    """Douglas-Peucker on (lat, lon) in a local flat projection; keeps indices."""
+def simplify(points, tolerance_km, forced=()):
+    """Douglas-Peucker on (lat, lon) in a local flat projection, by distance to
+    each segment; keeps the indices in `forced` and returns the kept indices."""
     n = len(points)
     if n <= 2:
         return list(range(n))
@@ -128,17 +143,21 @@ def simplify(points, tolerance_km):
     xy = [(x * kx, y * 110.57) for x, y in xy]
     keep = [False] * n
     keep[0] = keep[-1] = True
-    stack = [(0, n - 1)]
+    for k in forced:
+        keep[k] = True
+    anchors = [k for k in range(n) if keep[k]]
+    stack = list(zip(anchors, anchors[1:]))
     while stack:
         i, j = stack.pop()
         ax, ay = xy[i]
         bx, by = xy[j]
         dx, dy = bx - ax, by - ay
-        length = math.hypot(dx, dy)
+        length2 = dx * dx + dy * dy
         far, at = -1.0, -1
         for k in range(i + 1, j):
             px, py = xy[k]
-            d = abs(dy * (px - ax) - dx * (py - ay)) / length if length > 1e-9 else math.hypot(px - ax, py - ay)
+            f = 0.0 if length2 < 1e-12 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length2))
+            d = math.hypot(px - ax - f * dx, py - ay - f * dy)
             if d > far:
                 far, at = d, k
         if far > tolerance_km:
@@ -149,13 +168,24 @@ def simplify(points, tolerance_km):
 
 
 def split_antimeridian(vertices):
-    """(t, lat, lon, alt) vertices → line parts split where they cross ±180°,
-    with the times and altitudes of every vertex of every part in order (a
-    crossing adds one vertex at each edge, at the interpolated time)."""
-    parts, times, alts = [[]], [], []
-    for k, (t, lat, lon, alt) in enumerate(vertices):
+    """(t, lat, lon, alt, unseen) vertices → line parts split where they cross
+    ±180°, with the time, altitude and unseen flag (the segment to the next
+    vertex crosses a coverage gap) of every vertex of every part in order. A
+    crossing adds one vertex at each edge, at the interpolated time. A vertex
+    exactly on ±180° takes the sign of the one before it, and parts that
+    don't span two positions are dropped with their vertices."""
+    vertices = list(vertices)
+    for k in range(1, len(vertices)):
+        t, lat, lon, alt, gap = vertices[k]
+        if abs(lon) == 180:
+            vertices[k] = (t, lat, math.copysign(180, vertices[k - 1][2]), alt, gap)
+    if vertices and abs(vertices[0][2]) == 180 and len(vertices) > 1:
+        t, lat, lon, alt, gap = vertices[0]
+        vertices[0] = (t, lat, math.copysign(180, vertices[1][2]), alt, gap)
+    parts = [[]]
+    for k, (t, lat, lon, alt, gap) in enumerate(vertices):
         if k:
-            pt, plat, plon, palt = vertices[k - 1]
+            pt, plat, plon, palt, pgap = vertices[k - 1]
             if abs(lon - plon) > 180:
                 edge = 180 if plon > 0 else -180
                 span = (lon + (360 if plon > 0 else -360)) - plon
@@ -163,14 +193,13 @@ def split_antimeridian(vertices):
                 clat = plat + (lat - plat) * f
                 ct = int(pt + (t - pt) * f)
                 calt = int(palt + (alt - palt) * f)
-                parts[-1].append((clat, edge))
-                parts.append([(clat, -edge)])
-                times += [ct, ct]
-                alts += [calt, calt]
-        parts[-1].append((lat, lon))
-        times.append(int(t))
-        alts.append(int(alt))
-    return parts, times, alts
+                parts[-1].append((clat, edge, ct, calt, pgap))
+                parts.append([(clat, -edge, ct, calt, pgap)])
+        parts[-1].append((lat, lon, int(t), int(alt), gap))
+    parts = [p for p in parts if len({(round(v[0], 5), round(v[1], 5)) for v in p}) >= 2]
+    coords = [[(v[0], v[1]) for v in p] for p in parts]
+    flat = [v for p in parts for v in p]
+    return coords, [v[2] for v in flat], [v[3] for v in flat], [v[4] for v in flat]
 
 
 def wkt(parts):
@@ -217,6 +246,7 @@ class Day:
         legs = []
         leg = None
         last_ground = None
+        reason = "appeared"
         for p in trace:
             if len(p) < 4 or p[1] is None:
                 continue
@@ -225,34 +255,45 @@ class Day:
             flags = p[6] if len(p) > 6 and isinstance(p[6], int) else 0
             if alt == "ground":
                 if leg:
-                    leg["landed"] = (t, p[1], p[2])
+                    lt, lp = leg["last_air"]
+                    if t - lt <= LANDED_WITHIN_S and km_between(lp[1], lp[2], p[1], p[2]) <= LANDED_KM:
+                        leg["landed"] = (t, p[1], p[2])
+                        leg["end"] = "ground"
+                    else:
+                        leg["end"] = "lost"
                     legs.append(leg)
                     leg = None
                 last_ground = (t, p[1], p[2])
+                reason = "ground"
                 continue
             airborne = isinstance(alt, (int, float))
-            if leg and (flags & FLAG_NEW_LEG or (airborne and self.stopped(leg, t, p))):
-                legs.append(leg)
-                leg = None
-                last_ground = None
+            if leg:
+                split = "new_leg_flag" if flags & FLAG_NEW_LEG else self.stopped(leg, t, p) if airborne else None
+                if split:
+                    leg["end"] = split
+                    legs.append(leg)
+                    leg = None
+                    last_ground = None
+                    reason = split
             if not airborne:
                 if leg:
                     leg["points"].append((t, p))
                 continue
             if not leg:
                 ground = last_ground if last_ground and t - last_ground[0] <= GROUND_BEFORE_S else None
-                leg = {"points": [], "left": ground, "landed": None, "last_alt": alt}
+                start = "appeared" if reason == "ground" and not ground else reason
+                leg = {"points": [], "left": ground, "landed": None, "start": start, "end": "lost"}
             leg["points"].append((t, p))
-            leg["last_alt"] = alt
+            leg["last_air"] = (t, p)
         if leg:
             legs.append(leg)
-        legs = [l for l in legs if l["points"] and l["points"][-1][0] - l["points"][0][0] >= MIN_AIRBORNE_S]
+        legs = [l for l in legs if l.get("last_air") and l["last_air"][0] - next(t for t, p in l["points"] if isinstance(p[3], (int, float))) >= MIN_AIRBORNE_S]
         part, part_offset, spans = self.locate(offset, size)
-        for n, l in enumerate(legs):
-            row = self.row(data, hex_, l)
+        rows = [r for r in (self.row(data, hex_, l) for l in legs) if r]
+        for n, row in enumerate(rows):
             row.update(
                 leg_index=n,
-                legs_that_day=len(legs),
+                legs_that_day=len(rows),
                 archive_part=part,
                 trace_offset=part_offset,
                 trace_size=size,
@@ -262,34 +303,47 @@ class Day:
 
     @staticmethod
     def stopped(leg, t, p):
-        """Whether the gap before this airborne point hid a landing."""
-        lt, lp = leg["points"][-1]
+        """Why the gap before this airborne point hid a landing, or None."""
+        lt, lp = leg["last_air"]
         gap = t - lt
         if gap <= GAP_S:
-            return False
-        if p[3] < LOW_FT and leg["last_alt"] < LOW_FT:
-            return True
-        return km_between(lp[1], lp[2], p[1], p[2]) / (gap / 3600) < STOPPED_KMH
+            return None
+        if p[3] < LOW_FT and lp[3] < LOW_FT:
+            return "gap_low"
+        recent = [q[4] for _, q in leg["points"][-30:] if isinstance(q[4], (int, float)) and q[4] > 0]
+        if not recent:
+            return None
+        own_kmh = sorted(recent)[len(recent) // 2] * 1.852
+        made_kmh = km_between(lp[1], lp[2], p[1], p[2]) / (gap / 3600)
+
+        def rate(q):
+            for k in (7, 11):
+                if len(q) > k and isinstance(q[k], (int, float)):
+                    return q[k]
+            return None
+
+        before, after = rate(lp), rate(p)
+        came_down = lp[3] < LOW_FT or (before is not None and before < -CLIMB_FPM)
+        went_up = after is not None and after > CLIMB_FPM
+        return "gap_stopped" if made_kmh < STOPPED_SHARE * own_kmh and came_down and went_up else None
 
     def from_schedule(self, route, dep, arr, first, last):
         """The unseen end of a flight from its callsign's scheduled route,
         where the seen end is on that route and the track made toward (or
         came from) the scheduled airport rather than away from it."""
         seen = dep or arr
-        if seen[2] not in route:
-            return None
-        i = route.index(seen[2])
-        j = i + 1 if dep else i - 1
-        if not 0 <= j < len(route):
-            return None
-        other = self.airports.by_code.get(route[j])
-        if not other:
-            return None
         far, near = (first, last) if dep else (last, first)
-        to_other = km_between(near[1], near[2], other[0], other[1])
-        if to_other >= km_between(far[1], far[2], other[0], other[1]) or to_other > km_between(seen[0], seen[1], other[0], other[1]):
-            return None
-        return other
+        for i, code in enumerate(route):
+            j = i + 1 if dep else i - 1
+            if code != seen[2] or not 0 <= j < len(route):
+                continue
+            other = self.airports.by_code.get(route[j])
+            if not other or other is seen:
+                continue
+            to_other = km_between(near[1], near[2], other[0], other[1])
+            if to_other < km_between(far[1], far[2], other[0], other[1]) and to_other <= km_between(seen[0], seen[1], other[0], other[1]):
+                return other
+        return None
 
     def end_airport(self, point, alt_ft, on_ground):
         if point is None:
@@ -349,7 +403,7 @@ class Day:
         airline_icao = callsign[:3] if callsign and len(callsign) > 3 and callsign[:3].isalpha() and callsign[3:4].isdigit() else None
         airline = self.airlines.get(airline_icao) if airline_icao else None
         number = callsign[3:] if airline_icao else None
-        baro = [p[3] for _, p in air]
+        baro = [p[3] for _, p in air if not (len(p) > 6 and isinstance(p[6], int) and p[6] & FLAG_ALT_GEOM)] or [p[3] for _, p in air]
         cruise = percentile(baro, 0.9)
         cruise_gs = [p[4] for _, p in air if isinstance(p[4], (int, float)) and cruise and p[3] >= 0.9 * cruise]
 
@@ -375,14 +429,46 @@ class Day:
         minutes = {int(t // 60) for t, _ in air}
         span_min = int(last_t // 60) - int(first_t // 60) + 1
 
-        latlon = [(p[1], p[2]) for _, p in air]
-        keep = simplify(latlon, SIMPLIFY_KM)
-        parts, times, alts = split_antimeridian([(air[k][0], air[k][1][1], air[k][1][2], air[k][1][3]) for k in keep])
-        lats = [p[1] for _, p in air]
-        lons = [p[2] for _, p in air]
+        # A line needs two positions apart at the precision written (5
+        # decimals, ~1 m); a flight that never moved that far has none.
+        def at(p):
+            return (round(p[1], 5), round(p[2], 5))
+
+        if len({at(p) for _, p in air}) < 2:
+            return None
+        gaps = [k for k in range(len(air) - 1) if air[k + 1][0] - air[k][0] > COVERAGE_GAP_S]
+        keep = simplify([(p[1], p[2]) for _, p in air], SIMPLIFY_KM, forced=[i for k in gaps for i in (k, k + 1)])
+        if len({at(air[k][1]) for k in keep}) < 2:
+            first_at = air[0][1]
+            far = max(range(len(air)), key=lambda k: km_between(first_at[1], first_at[2], air[k][1][1], air[k][1][2]))
+            keep = sorted(set(keep) | {far})
+        gap_set = set(gaps)
+        vertices = []
+        for n, k in enumerate(keep):
+            t, p = air[k]
+            nxt = keep[n + 1] if n + 1 < len(keep) else None
+            vertices.append((t, p[1], p[2], p[3], nxt == k + 1 and k in gap_set))
+        parts, times, alts, unseen = split_antimeridian(vertices)
+        if not parts:
+            return None
+        lats = [p[1] for _, p in air] + [lat for part in parts for lat, _ in part]
+        lons = [p[2] for _, p in air] + [lon for part in parts for _, lon in part]
         db = int(data.get("dbFlags") or 0)
         year = data.get("year")
         flight_number = f"{airline[0]}{number}" if airline and airline[0] and number else None
+
+        starts_edge = left is None and first_t - self.start < DAY_EDGE_S
+        ends_edge = landed is None and self.start + 86400 - last_t < DAY_EDGE_S
+
+        def own(airport, km, seen):
+            return {
+                "airport": airport[2] if airport else None,
+                "iata": airport[3] if airport else None,
+                "name": airport[4] if airport else None,
+                "country": airport[5] if airport else None,
+                "km": km,
+                "seen": seen,
+            }
 
         return {
             "flight_id": f"{hex_}-{int(first_t)}",
@@ -431,8 +517,12 @@ class Day:
             "arrival_country": arr[5] if arr else None,
             "arrival_airport_km": arr_km,
             "arrival_seen": arr_src,
-            "starts_at_day_edge": left is None and first_t - self.start < DAY_EDGE_S,
-            "ends_at_day_edge": landed is None and self.start + 86400 - last_t < DAY_EDGE_S,
+            "departure_own": own(dep, dep_km, dep_src),
+            "arrival_own": own(arr, arr_km, arr_src),
+            "start_reason": "ground" if left else "day_edge" if starts_edge else leg["start"],
+            "end_reason": "ground" if landed else "day_edge" if ends_edge else leg["end"],
+            "starts_at_day_edge": starts_edge,
+            "ends_at_day_edge": ends_edge,
             "path_km": round(path_km, 1),
             "great_circle_km": round(km_between(first[1], first[2], last[1], last[2]), 1),
             "max_alt_ft": max(baro),
@@ -442,7 +532,7 @@ class Day:
             "cruise_gs_kt": round(percentile(cruise_gs, 0.5), 1) if cruise_gs else None,
             "max_mach": round(max(mach), 3) if mach else None,
             "points": len(pts),
-            "max_gap_s": int(max_gap),
+            "max_gap_s": math.ceil(max_gap),
             "coverage": round(len(minutes) / span_min, 3) if span_min else None,
             "sources": dict(sources),
             "mlat_share": round(sources.get("mlat", 0) / max(1, sum(sources.values())), 3),
@@ -457,7 +547,49 @@ class Day:
             "line_wkt": wkt(parts),
             "line_times": times,
             "line_alt_ft": alts,
+            "line_unseen": unseen,
         }
+
+
+WORKER_DAY = None
+
+
+def start_worker(day, parts, ref):
+    global WORKER_DAY
+    WORKER_DAY = Day(
+        day,
+        parts,
+        Airports(f"{ref}/airports.csv"),
+        load_airlines(f"{ref}/airlines.csv"),
+        load_routes(f"{ref}/routes.csv"),
+    )
+
+
+def index_batch(batch):
+    """Rows for a batch of (trace bytes, offset, size), as NDJSON lines."""
+    aircraft = 0
+    lines = []
+    for raw, offset, size in batch:
+        try:
+            data = json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
+        except (OSError, ValueError):
+            continue
+        aircraft += 1
+        lines.extend(json.dumps(row, separators=(",", ":")) + "\n" for row in WORKER_DAY.flights(data, offset, size))
+    return aircraft, lines
+
+
+def batches(tar, size=200):
+    batch = []
+    for m in tar:
+        if not m.isfile() or "trace_full" not in m.name:
+            continue
+        batch.append((tar.extractfile(m).read(), m.offset_data, m.size))
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
 
 
 def main():
@@ -465,32 +597,39 @@ def main():
     ap.add_argument("--day", required=True)
     ap.add_argument("--parts", required=True, help="JSON list of the archive's parts: [{name, size}]")
     ap.add_argument("--ref", required=True, help="folder with airports.csv, airlines.csv, routes.csv")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="worker processes (default: one per CPU)")
     args = ap.parse_args()
     parts = json.load(open(args.parts))
-    day = Day(
-        args.day,
-        parts,
-        Airports(f"{args.ref}/airports.csv"),
-        load_airlines(f"{args.ref}/airlines.csv"),
-        load_routes(f"{args.ref}/routes.csv"),
-    )
     out = sys.stdout
     aircraft = flights = 0
-    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tar:
-        for m in tar:
-            if not m.isfile() or "trace_full" not in m.name:
-                continue
-            raw = tar.extractfile(m).read()
-            try:
-                data = json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
-            except (OSError, ValueError):
-                continue
-            aircraft += 1
-            for row in day.flights(data, m.offset_data, m.size):
-                out.write(json.dumps(row, separators=(",", ":")) + "\n")
-                flights += 1
-            if aircraft % 10000 == 0:
-                print(f"{aircraft} aircraft, {flights} flights", file=sys.stderr, flush=True)
+    reported = 0
+
+    def take(result):
+        nonlocal aircraft, flights, reported
+        n, lines = result
+        out.writelines(lines)
+        aircraft += n
+        flights += len(lines)
+        if aircraft - reported >= 10000:
+            reported = aircraft
+            print(f"{aircraft} aircraft, {flights} flights", file=sys.stderr, flush=True)
+
+    # Batches go out in archive order and come back in the same order, with
+    # at most a few per worker in flight so the archive is never buffered. A
+    # failed batch or a lost worker stops the build.
+    with ProcessPoolExecutor(args.jobs, initializer=start_worker, initargs=(args.day, parts, args.ref)) as pool:
+        pending = deque()
+        try:
+            with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tar:
+                for batch in batches(tar):
+                    pending.append(pool.submit(index_batch, batch))
+                    while len(pending) >= args.jobs * 3:
+                        take(pending.popleft().result())
+            while pending:
+                take(pending.popleft().result())
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
     print(f"done: {aircraft} aircraft, {flights} flights", file=sys.stderr, flush=True)
 
 

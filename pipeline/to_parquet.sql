@@ -18,12 +18,13 @@ COPY (
     departure_lat, departure_lon, arrival_lat, arrival_lon,
     departure_airport, departure_airport_iata, departure_airport_name, departure_country, departure_airport_km, departure_seen,
     arrival_airport, arrival_airport_iata, arrival_airport_name, arrival_country, arrival_airport_km, arrival_seen,
-    starts_at_day_edge, ends_at_day_edge, NULL::VARCHAR AS continues_from, NULL::VARCHAR AS continues_to,
+    start_reason, end_reason, starts_at_day_edge, ends_at_day_edge,
+    NULL::VARCHAR AS continues_from, NULL::VARCHAR AS continues_to, departure_own, arrival_own,
     path_km, great_circle_km, max_alt_ft, max_alt_geom_ft, cruise_alt_ft, max_gs_kt, cruise_gs_kt, max_mach,
     points, max_gap_s, coverage, sources, mlat_share, adsb_version, min_nic, min_nac_p,
     {'xmin': min_lon, 'ymin': min_lat, 'xmax': max_lon, 'ymax': max_lat} AS bbox, crosses_antimeridian,
     ST_GeomFromText(line_wkt) AS geometry,
-    line_times, line_alt_ft,
+    line_times, line_alt_ft, line_unseen,
     getvariable('release') AS archive_release, archive_part, trace_offset, trace_size, trace_spans_parts,
     leg_index, legs_that_day
   FROM read_json(getvariable('src'), format = 'newline_delimited', columns = {
@@ -39,14 +40,21 @@ COPY (
     departure_airport_name: 'VARCHAR', departure_country: 'VARCHAR', departure_airport_km: 'FLOAT',
     departure_seen: 'VARCHAR', arrival_airport: 'VARCHAR', arrival_airport_iata: 'VARCHAR',
     arrival_airport_name: 'VARCHAR', arrival_country: 'VARCHAR', arrival_airport_km: 'FLOAT',
-    arrival_seen: 'VARCHAR', starts_at_day_edge: 'BOOLEAN', ends_at_day_edge: 'BOOLEAN',
+    arrival_seen: 'VARCHAR', start_reason: 'VARCHAR', end_reason: 'VARCHAR',
+    starts_at_day_edge: 'BOOLEAN', ends_at_day_edge: 'BOOLEAN',
+    departure_own: 'STRUCT(airport VARCHAR, iata VARCHAR, name VARCHAR, country VARCHAR, km FLOAT, seen VARCHAR)',
+    arrival_own: 'STRUCT(airport VARCHAR, iata VARCHAR, name VARCHAR, country VARCHAR, km FLOAT, seen VARCHAR)',
     path_km: 'FLOAT', great_circle_km: 'FLOAT', max_alt_ft: 'INTEGER', max_alt_geom_ft: 'INTEGER',
     cruise_alt_ft: 'INTEGER', max_gs_kt: 'FLOAT', cruise_gs_kt: 'FLOAT', max_mach: 'FLOAT',
     points: 'INTEGER', max_gap_s: 'INTEGER', coverage: 'FLOAT', sources: 'MAP(VARCHAR, INTEGER)',
     mlat_share: 'FLOAT', adsb_version: 'TINYINT', min_nic: 'TINYINT', min_nac_p: 'TINYINT',
     min_lat: 'DOUBLE', min_lon: 'DOUBLE', max_lat: 'DOUBLE', max_lon: 'DOUBLE', crosses_antimeridian: 'BOOLEAN', line_wkt: 'VARCHAR',
-    line_times: 'BIGINT[]', line_alt_ft: 'INTEGER[]', archive_part: 'VARCHAR', trace_offset: 'BIGINT',
+    line_times: 'BIGINT[]', line_alt_ft: 'INTEGER[]', line_unseen: 'BOOLEAN[]', archive_part: 'VARCHAR', trace_offset: 'BIGINT',
     trace_size: 'INTEGER', trace_spans_parts: 'BOOLEAN', leg_index: 'SMALLINT', legs_that_day: 'SMALLINT'
   })
   ORDER BY departure_time, hex
-) TO (getvariable('dst')) (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 20000);
+) TO (getvariable('dst')) (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 20000, KV_METADATA {
+  license: 'ODbL-1.0 https://opendatacommons.org/licenses/odbl/1-0/',
+  attribution: 'Derived from the adsb.lol globe_history archive (https://github.com/adsblol), (c) adsb.lol contributors. Airlines and routes: VRS standing data (CC0). Airports: OurAirports (public domain).',
+  source: 'https://github.com/Shane98c/adsb-geoparquet'
+});

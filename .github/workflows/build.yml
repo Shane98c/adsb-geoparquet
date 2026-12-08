@@ -1,11 +1,19 @@
 # Builds each day's flights.parquet from adsb.lol's globe_history release and
-# publishes it as release vYYYY-MM-DD, then refreshes manifest.json on the
-# `manifest` release. Daily: yesterday. Backfill: dispatch with from/to (at
-# most 250 days a run); days already released are skipped unless `force`.
+# publishes it as release vYYYY-MM-DD (flights.parquet + meta.json), stitches
+# flights across midnight with the neighbouring days, then refreshes
+# manifest.json on the `manifest` release.
 #
-# Optional mirror to Cloudflare R2: set secrets CLOUDFLARE_API_TOKEN and
-# CLOUDFLARE_ACCOUNT_ID and repository variable R2_BUCKET; each day then also
-# goes to r2://$R2_BUCKET/flights/date=YYYY-MM-DD/flights.parquet.
+# Daily: the last 7 days, so a day that failed or was missing upstream is
+# retried. Backfill: dispatch with from/to (at most 100 days a run). A day is
+# done once publish_day.sh has finished it (pipeline/complete.jq); other days
+# are (re)built, and `force` rebuilds done days too. The stitch runs over the
+# whole requested range every time, so a rerun repairs a failed stitch. Runs
+# queue on one `publish` group and never overlap.
+#
+# Optional mirror to Cloudflare R2: secrets CLOUDFLARE_API_TOKEN and
+# CLOUDFLARE_ACCOUNT_ID and repository variable R2_BUCKET. Each day goes to
+# r2://$R2_BUCKET/flights/date=YYYY-MM-DD/ before its GitHub release is
+# finished, so a finished release means both copies are up.
 name: build
 
 on:
@@ -14,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       from:
-        description: First day (YYYY-MM-DD); empty = yesterday
+        description: First day (YYYY-MM-DD); empty = 7 days ago
         required: false
       to:
         description: Last day (YYYY-MM-DD); empty = yesterday
@@ -25,11 +33,12 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: build-${{ github.event_name }}
+  group: publish
   cancel-in-progress: false
+  queue: max
 
 env:
   DUCKDB_VERSION: v1.5.5
@@ -40,7 +49,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       days: ${{ steps.days.outputs.days }}
+      from: ${{ steps.days.outputs.from }}
+      to: ${{ steps.days.outputs.to }}
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - id: days
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,101 +62,140 @@ jobs:
           TO: ${{ inputs.to }}
           FORCE: ${{ inputs.force && '1' || '' }}
         run: |
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 5000 --json tagName --jq '.[].tagName' > released.txt
+          set -o pipefail
+          pipeline/gh_retry.sh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | .tag_name, ($(cat pipeline/complete.jq) | \"done:\" + .)" > releases.txt
           python3 - >>"$GITHUB_OUTPUT" <<'PY'
           import datetime as d, json, os
-          yesterday = d.date.today() - d.timedelta(days=1)
+          one = d.timedelta(days=1)
+          yesterday = d.date.today() - one
           to = d.date.fromisoformat(os.environ["TO"]) if os.environ.get("TO") else yesterday
-          start = d.date.fromisoformat(os.environ["FROM"]) if os.environ.get("FROM") else to
-          if start > to or (to - start).days >= 250:
-              raise SystemExit(f"bad range {start}..{to} (at most 250 days a run)")
-          released = set(open("released.txt").read().split())
-          days = [str(start + d.timedelta(days=i)) for i in range((to - start).days + 1)]
+          start = d.date.fromisoformat(os.environ["FROM"]) if os.environ.get("FROM") else to - 6 * one
+          if start > to or (to - start).days >= 100 or start < d.date(2023, 2, 1):
+              raise SystemExit(f"bad range {start}..{to} (at most 100 days a run, from 2023-02)")
+          lines = open("releases.txt").read().split()
+          done = {t[5:] for t in lines if t.startswith("done:")}
+          tags = set(lines)
+          days = [start + i * one for i in range((to - start).days + 1)]
           if not os.environ.get("FORCE"):
-              days = [day for day in days if f"v{day}" not in released]
-          print("days=" + json.dumps(days))
+              days = [day for day in days if f"v{day}" not in done]
+          # A neighbour whose publish was cut short is rebuilt too, so the
+          # stitch can reach it.
+          for day in (start - one, to + one):
+              if f"v{day}" in tags and f"v{day}" not in done:
+                  days.append(day)
+          print("days=" + json.dumps(sorted(str(day) for day in days)))
+          print(f"from={min([start, *days])}")
+          print(f"to={max([to, *days])}")
           PY
 
   build:
     needs: days
     if: ${{ needs.days.outputs.days != '[]' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       max-parallel: 10
       matrix:
         day: ${{ fromJSON(needs.days.outputs.days) }}
+    env:
+      DAY: ${{ matrix.day }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Install DuckDB
         run: |
-          curl -fsSL -o duckdb.zip "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-amd64.zip"
+          curl -fsSL --retry 5 -o duckdb.zip "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-amd64.zip"
           unzip -q duckdb.zip -d "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      - name: Tests
+        run: python3 -m unittest discover -s tests
       - name: Build ${{ matrix.day }}
+        id: build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: pipeline/build_day.sh "${{ matrix.day }}" "$RUNNER_TEMP/out"
-      - name: Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DAY: ${{ matrix.day }}
         run: |
-          dir="$RUNNER_TEMP/out/$DAY"
-          notes=$(python3 pipeline/notes.py "$dir/meta.json")
-          gh release delete "v$DAY" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "v$DAY" "$dir/flights.parquet" "$dir/meta.json" --repo "$GITHUB_REPOSITORY" --title "$DAY" --notes "$notes" --latest=false
-      - name: Mirror to R2
-        if: ${{ vars.R2_BUCKET != '' }}
+          set +e
+          pipeline/build_day.sh "$DAY" "$RUNNER_TEMP/out"
+          code=$?
+          set -e
+          if [ "$code" = 10 ]; then echo "built=false" >>"$GITHUB_OUTPUT"; echo "::notice::no adsb.lol release for $DAY"; exit 0; fi
+          [ "$code" = 0 ] || exit "$code"
+          echo "built=true" >>"$GITHUB_OUTPUT"
+      - name: Publish
+        if: ${{ steps.build.outputs.built == 'true' }}
         env:
+          GH_TOKEN: ${{ github.token }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          DAY: ${{ matrix.day }}
-          BUCKET: ${{ vars.R2_BUCKET }}
-        run: |
-          dir="$RUNNER_TEMP/out/$DAY"
-          for f in flights.parquet meta.json; do
-            npx -y "wrangler@$WRANGLER_VERSION" r2 object put "$BUCKET/flights/date=$DAY/$f" --file "$dir/$f" --remote
-          done
+        run: pipeline/publish_day.sh "$DAY" "$RUNNER_TEMP/out/$DAY"
 
   stitch:
     needs: [days, build]
-    if: ${{ !cancelled() && needs.days.outputs.days != '[]' }}
+    if: ${{ !cancelled() && needs.days.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 330
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Install DuckDB
         run: |
-          curl -fsSL -o duckdb.zip "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-amd64.zip"
+          curl -fsSL --retry 5 -o duckdb.zip "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-amd64.zip"
           unzip -q duckdb.zip -d "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
       - name: Stitch flights across midnight
         env:
           GH_TOKEN: ${{ github.token }}
-          DAYS: ${{ needs.days.outputs.days }}
           R2_BUCKET: ${{ vars.R2_BUCKET }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          from=$(python3 -c 'import json,os; print(min(json.loads(os.environ["DAYS"])))')
-          to=$(python3 -c 'import json,os; print(max(json.loads(os.environ["DAYS"])))')
-          pipeline/stitch_range.sh "$from" "$to" "$RUNNER_TEMP/stitch"
+        run: pipeline/stitch_range.sh "${{ needs.days.outputs.from }}" "${{ needs.days.outputs.to }}" "$RUNNER_TEMP/stitch"
 
   manifest:
-    needs: [build, stitch]
-    if: ${{ !cancelled() }}
+    needs: stitch
+    if: ${{ !cancelled() && needs.stitch.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Write manifest.json
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 5000 --json tagName --jq '.[].tagName' |
+          set -o pipefail
+          pipeline/gh_retry.sh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | $(cat pipeline/complete.jq)" |
             python3 pipeline/manifest.py "$GITHUB_REPOSITORY" > manifest.json
-          gh release view manifest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
-            gh release create manifest --repo "$GITHUB_REPOSITORY" --title "manifest" --notes "Every released day and its file URL." --latest=false
-          gh release upload manifest manifest.json --repo "$GITHUB_REPOSITORY" --clobber
+          echo '{"days": []}' > old.json
+          if assets=$(pipeline/gh_retry.sh release view manifest --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>view.err); then
+            exists=1
+            if grep -qx manifest.json <<<"$assets"; then
+              pipeline/gh_retry.sh release download manifest --repo "$GITHUB_REPOSITORY" --pattern manifest.json --output old.json --clobber
+            fi
+          elif grep -qi "not found" view.err; then
+            exists=0
+          else
+            cat view.err >&2; exit 1
+          fi
+          python3 - <<'PY'
+          import json, sys
+          new = {d["date"] for d in json.load(open("manifest.json"))["days"]}
+          old = {d["date"] for d in json.load(open("old.json"))["days"]}
+          if not new or old - new:
+              sys.exit(f"refusing a manifest of {len(new)} days that drops {sorted(old - new)[:10]}")
+          PY
+          if [ "$exists" = 1 ]; then
+            pipeline/gh_retry.sh release upload manifest manifest.json --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            pipeline/gh_retry.sh release create manifest manifest.json --repo "$GITHUB_REPOSITORY" --title "manifest" --notes "Every published day and its file URLs." --latest=false
+          fi
       - name: Mirror manifest to R2
         if: ${{ vars.R2_BUCKET != '' }}
         env:

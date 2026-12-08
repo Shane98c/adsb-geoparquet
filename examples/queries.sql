@@ -44,15 +44,17 @@ WHERE emergency;
 
 -- 6. Where a flight was at a moment: interpolate along its simplified line.
 --    line_times holds the Unix time of every vertex, through the line's parts
---    in order (a flight across ±180° is a MultiLineString).
+--    in order (a flight across ±180° is a MultiLineString); line_unseen marks
+--    segments that cross a coverage gap, where its position isn't known.
 WITH f AS (
-  SELECT ST_Dump(ST_Points(geometry)) AS pts, line_times
-  FROM read_parquet(day_url('2026-11-22')) WHERE flight_number = 'UA1'
+  SELECT ST_Dump(ST_Points(geometry)) AS pts, line_times, line_unseen
+  FROM read_parquet(day_url('2026-11-22')) WHERE flight_number = 'AA171'
 ), seg AS (
-  SELECT pts[i].geom AS a, pts[i + 1].geom AS b, line_times[i] AS ta, line_times[i + 1] AS tb
+  SELECT pts[i].geom AS a, pts[i + 1].geom AS b, line_times[i] AS ta, line_times[i + 1] AS tb, line_unseen[i] AS unseen
   FROM f, range(1, len(pts)) r(i)
 )
-SELECT ST_Y(a) + (ST_Y(b) - ST_Y(a)) * (t - ta) / (tb - ta) AS lat,
-       ST_X(a) + (ST_X(b) - ST_X(a)) * (t - ta) / (tb - ta) AS lon
-FROM seg, (SELECT epoch(TIMESTAMPTZ '2026-11-22 18:00:00+00')::BIGINT AS t)
-WHERE t BETWEEN ta AND tb AND tb > ta;
+SELECT CASE WHEN unseen THEN NULL ELSE ST_Y(a) + (ST_Y(b) - ST_Y(a)) * (t - ta) / (tb - ta) END AS lat,
+       CASE WHEN unseen THEN NULL ELSE ST_X(a) + (ST_X(b) - ST_X(a)) * (t - ta) / (tb - ta) END AS lon,
+       unseen
+FROM seg, (SELECT epoch(TIMESTAMPTZ '2026-11-22 14:00:00+00')::BIGINT AS t)
+WHERE t >= ta AND t < tb;

@@ -6,7 +6,7 @@ import re
 import sys
 
 repo = sys.argv[1]
-days = sorted(t[1:] for t in sys.stdin.read().split() if re.fullmatch(r"v\d{4}-\d{2}-\d{2}", t))
+days = sorted({t[1:] for t in sys.stdin.read().split() if re.fullmatch(r"v\d{4}-\d{2}-\d{2}", t)})
 json.dump(
     {
         "days": [
