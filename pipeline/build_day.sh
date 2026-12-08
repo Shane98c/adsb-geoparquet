@@ -72,17 +72,13 @@ fi
 # and meta.json marks it partial. A day's release can sit in the next year's
 # repo.
 MIN_BYTES=$((50 * 1024 * 1024))
-tar_bytes() { "$PYTHON" -c '
-import json, re, sys
-print(sum(a["size"] for a in json.load(open(sys.argv[1]))["assets"] if re.search(r"\.tar(\.[a-z]{2})?$", a["name"])))
-' "$1"; }
 release=""
 best=-1
 for instance in prod-0 prod-1 prod-0tmp staging-0 staging-1 staging-0tmp test-0 test-1 mlatonly-0; do
   tag="v${DAY//-/.}-planes-readsb-$instance"
   for repo_year in "${DAY:0:4}" $((${DAY:0:4} + 1)); do
     api "repos/adsblol/globe_history_$repo_year/releases/tags/$tag" || continue
-    bytes=$(tar_bytes "$OUT/release.json")
+    bytes=$("$PYTHON" "$HERE/release_parts.py" "$OUT/release.json" --bytes)
     if [ "$bytes" -gt "$best" ]; then
       best=$bytes
       release="$tag"
@@ -96,14 +92,7 @@ done
 [ -n "$release" ] || { echo "no release for $DAY" >&2; exit 10; }
 [ "$best" -ge "$MIN_BYTES" ] || echo "only small releases for $DAY; using $release ($best bytes)" >&2
 
-"$PYTHON" -c '
-import json, re, sys
-assets = json.load(open(sys.argv[2]))["assets"]
-parts = sorted((a for a in assets if re.search(r"\.tar(\.[a-z]{2})?$", a["name"])), key=lambda a: a["name"])
-if not parts:
-    sys.exit("release has no tar parts")
-json.dump([{"name": a["name"], "size": a["size"], "url": a["browser_download_url"]} for a in parts], open(sys.argv[1], "w"), indent=1)
-' "$OUT/parts.json" "$OUT/best.json"
+"$PYTHON" "$HERE/release_parts.py" "$OUT/best.json" "$OUT/parts.json"
 rm -f "$OUT/release.json" "$OUT/best.json" "$OUT/headers"
 
 # Each part is downloaded to disk (resuming after a dropped connection, and
