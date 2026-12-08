@@ -7,7 +7,8 @@
 # attempt's output reaches stdout.
 #
 # `gh release` reports a throttled lookup of a release as "release not found",
-# so that error is retried when the tag does exist.
+# and an upload to a release GitHub hasn't settled yet as an HTTP 404, so
+# those errors are retried when the tag does exist.
 
 set -uo pipefail
 
@@ -17,7 +18,7 @@ trap 'rm -f "$out" "$err"' EXIT
 
 throttled() {
   grep -qiE "rate limit|HTTP 429" "$err" && return 0
-  if [ "${1:-}" = release ] && [ -n "${3:-}" ] && grep -qi "release not found" "$err"; then
+  if [ "${1:-}" = release ] && [ -n "${3:-}" ] && grep -qiE "release not found|HTTP 404" "$err"; then
     gh api "repos/$GITHUB_REPOSITORY/releases/tags/$3" --silent 2>/dev/null && return 0
   fi
   return 1
