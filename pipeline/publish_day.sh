@@ -29,7 +29,7 @@ fi
 
 if [ -n "${R2_BUCKET:-}" ]; then
   for f in flights.parquet meta.json; do
-    "$HERE/r2_put.sh" "$DIR/$f" "flights/date=$DAY/$f"
+    python3 "$HERE/r2_put.py" "$DIR/$f" "flights/date=$DAY/$f"
   done
 fi
 
