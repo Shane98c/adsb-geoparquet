@@ -174,7 +174,8 @@ extension on first use) and `curl`.
 broken (fewer than 5,000 flights, or under half with a callsign) and writes
 `meta.json`. The traces are parsed on every CPU core; a day takes about 2
 minutes on a 4-core machine plus the time to download its ~4 GB archive. The
-archive is read as a stream, so a build needs well under 1 GB of disk. Once two neighbouring days are built,
+archive is downloaded one part at a time (resuming dropped connections) and
+streamed into the parser, so a build needs about 3 GB of disk. Once two neighbouring days are built,
 `pipeline/stitch.py A/flights.parquet B/flights.parquet`, with A the earlier
 day, joins their flights across midnight.
 

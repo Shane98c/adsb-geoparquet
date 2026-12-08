@@ -65,21 +65,36 @@ fi
 
 # The day's release, best first. The prod and staging instances each see the
 # whole network; `*tmp` names stand in for them on a few days (2025-05-28 to
-# 2025-06-10). An MLAT-only release is all there is for some days
-# (2026-05-06): it is built, and meta.json marks it partial. A day's release
-# can sit in the next year's repo.
+# 2025-06-10), and some days also have `-1` instances. prod-0 is taken when
+# it holds at least MIN_BYTES of archive. Otherwise every instance is checked
+# and the largest is taken: a release can be all but empty (2023-03-10's
+# prod-0 is 174 KB) or cover only part of the day. An MLAT-only release is all there is for some days (2026-05-06): it is built,
+# and meta.json marks it partial. A day's release can sit in the next year's
+# repo.
+MIN_BYTES=$((50 * 1024 * 1024))
+tar_bytes() { "$PYTHON" -c '
+import json, re, sys
+print(sum(a["size"] for a in json.load(open(sys.argv[1]))["assets"] if re.search(r"\.tar(\.[a-z]{2})?$", a["name"])))
+' "$1"; }
 release=""
-for instance in prod-0 prod-0tmp staging-0 staging-0tmp test-0 mlatonly-0; do
+best=-1
+for instance in prod-0 prod-1 prod-0tmp staging-0 staging-1 staging-0tmp test-0 test-1 mlatonly-0; do
   tag="v${DAY//-/.}-planes-readsb-$instance"
   for repo_year in "${DAY:0:4}" $((${DAY:0:4} + 1)); do
-    if api "repos/adsblol/globe_history_$repo_year/releases/tags/$tag"; then
+    api "repos/adsblol/globe_history_$repo_year/releases/tags/$tag" || continue
+    bytes=$(tar_bytes "$OUT/release.json")
+    if [ "$bytes" -gt "$best" ]; then
+      best=$bytes
       release="$tag"
       repo="adsblol/globe_history_$repo_year"
-      break 2
+      mv "$OUT/release.json" "$OUT/best.json"
     fi
+    [ "$instance" = prod-0 ] && [ "$bytes" -ge "$MIN_BYTES" ] && break 2
+    break
   done
 done
 [ -n "$release" ] || { echo "no release for $DAY" >&2; exit 10; }
+[ "$best" -ge "$MIN_BYTES" ] || echo "only small releases for $DAY; using $release ($best bytes)" >&2
 
 "$PYTHON" -c '
 import json, re, sys
@@ -88,14 +103,30 @@ parts = sorted((a for a in assets if re.search(r"\.tar(\.[a-z]{2})?$", a["name"]
 if not parts:
     sys.exit("release has no tar parts")
 json.dump([{"name": a["name"], "size": a["size"], "url": a["browser_download_url"]} for a in parts], open(sys.argv[1], "w"), indent=1)
-' "$OUT/parts.json" "$OUT/release.json"
-rm -f "$OUT/release.json" "$OUT/headers"
+' "$OUT/parts.json" "$OUT/best.json"
+rm -f "$OUT/release.json" "$OUT/best.json" "$OUT/headers"
+
+# Each part is downloaded to disk (resuming after a dropped connection, and
+# checked against its listed size), streamed into the parser, then deleted,
+# so at most one part (up to 2 GB) is on disk at a time.
+fetch_part() {
+  local name="$1" size="$2" url="$3" file="$OUT/part" attempt have
+  rm -f "$file"
+  for attempt in 1 2 3 4 5 6 7 8; do
+    have=$([ -f "$file" ] && wc -c <"$file" | tr -d ' ' || echo 0)
+    [ "$have" = "$size" ] && break
+    curl -fsSL -C - -o "$file" "$url" || sleep $((attempt * 10))
+  done
+  have=$([ -f "$file" ] && wc -c <"$file" | tr -d ' ' || echo 0)
+  [ "$have" = "$size" ] || { echo "download of $name stopped at $have of $size bytes" >&2; return 1; }
+  cat "$file"
+  rm -f "$file"
+}
 
 start=$(date +%s)
-"$PYTHON" -c 'import json,sys; [print(p["url"]) for p in json.load(open(sys.argv[1]))]' "$OUT/parts.json" |
-  while read -r url; do
-    local_part="${ARCHIVE_DIR:-}/${url##*/}"
-    if [ -n "${ARCHIVE_DIR:-}" ] && [ -s "$local_part" ]; then cat "$local_part"; else curl -fsSL --retry 5 --retry-delay 10 "$url"; fi || exit 1
+"$PYTHON" -c 'import json,sys; [print(p["name"], p["size"], p["url"]) for p in json.load(open(sys.argv[1]))]' "$OUT/parts.json" |
+  while read -r name size url; do
+    if [ -n "${ARCHIVE_DIR:-}" ] && [ -s "$ARCHIVE_DIR/$name" ]; then cat "$ARCHIVE_DIR/$name"; else fetch_part "$name" "$size" "$url"; fi || exit 1
   done |
   "$PYTHON" -I "$HERE/index_day.py" --day "$DAY" --parts "$OUT/parts.json" --ref "$REF" >"$OUT/flights.ndjson" 2>"$OUT/index.log" ||
   { tail -30 "$OUT/index.log" >&2; exit 1; }
