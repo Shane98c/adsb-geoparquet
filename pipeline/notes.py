@@ -8,6 +8,6 @@ s = m["stats"]
 print(
     f"{s['flights']:,} flights by {s['aircraft']:,} aircraft on {m['date']} (UTC), "
     f"from adsb.lol release {m['source']['release']}"
-    + (" (MLAT-only: partial)" if m["source"].get("partial") else "")
+    + (f" (partial: {m['source'].get('note') or 'incomplete'})" if m["source"].get("partial") else "")
     + f". Data licence: ODbL 1.0, {m['license']['url']}. {m['license']['attribution']}"
 )

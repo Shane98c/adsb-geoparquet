@@ -161,7 +161,7 @@ on `departure_time` skips the groups outside its range.
 - Airports and flight numbers are inferred and will sometimes be wrong or missing.
 - `scheduled_route` is the callsign's schedule as of the build, which may differ from the schedule on the day.
 - adsb.lol's archive starts on 16 February 2023, with test releases at first, and coverage grew through 2023.
-- Each day is built from adsb.lol's production release, or its staging or test release where there's no production one; `meta.json` names the release. A day with only an MLAT-only release (aircraft located by multilateration, without their own position reports) is built from that, with `source.partial` set in its `meta.json`.
+- Each day is built from adsb.lol's production release, or its staging or test release where there's no production one; `meta.json` names the release. A day with only an MLAT-only release (aircraft located by multilateration, without their own position reports) is built from that, with `source.partial` set in its `meta.json`. So is a day whose release is much thinner than usual (under 5,000 flights, or under half of them with a callsign), as on 2026-05-05 when adsb.lol's archive was incomplete; `source.note` says why. Builds with fewer than 1,000 flights are refused as broken.
 - The dataset includes every aircraft adsb.lol publishes, including those on the FAA's LADD list or using Privacy ICAO Addresses, flagged by `ladd` and `pia`. Filter on those columns if your use should leave them out.
 
 ## Build it yourself
@@ -170,9 +170,9 @@ You need Python 3.10 or later, the DuckDB CLI (it installs its spatial
 extension on first use) and `curl`.
 `pipeline/build_day.sh 2026-11-22 out/` streams the day's release through
 `pipeline/index_day.py` (standard-library Python) into
-`pipeline/to_parquet.sql`. Then `pipeline/meta.py` refuses a day that looks
-broken (fewer than 5,000 flights, or under half with a callsign) and writes
-`meta.json`. The traces are parsed on every CPU core; a day takes about 2
+`pipeline/to_parquet.sql`. Then `pipeline/meta.py` writes `meta.json`,
+marking a thin day partial (fewer than 5,000 flights, or under half with a
+callsign) and refusing a build with fewer than 1,000 flights as broken. The traces are parsed on every CPU core; a day takes about 2
 minutes on a 4-core machine plus the time to download its ~4 GB archive. The
 archive is downloaded one part at a time (resuming dropped connections) and
 streamed into the parser, so a build needs about 3 GB of disk. Once two neighbouring days are built,

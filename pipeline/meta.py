@@ -1,6 +1,7 @@
 """A built day's meta.json: its stats, where it came from, and its licence.
-Refuses (exits non-zero) when the table looks broken, so a bad day is never
-released.
+A day thinner than usual (adsb.lol's archive for it is incomplete) is
+marked partial, with the reason; one too thin to be anything but a broken
+build is refused (exits non-zero), so it's never released.
 
     python3 meta.py OUT/DAY --day D --repo R --release T --ref REF --commit C --seconds S
     python3 meta.py OUT/DAY --refresh     # after stitching: new stats and checksum
@@ -13,7 +14,11 @@ import subprocess
 import sys
 import time
 
+# Fewer flights than this, or under half with a callsign, and the day is
+# marked partial; fewer than BROKEN_FLIGHTS and the build is refused.
 MIN_FLIGHTS = 5000
+MIN_CALLSIGN_SHARE = 0.5
+BROKEN_FLIGHTS = 1000
 LICENSE = {
     "name": "ODbL-1.0",
     "url": "https://opendatacommons.org/licenses/odbl/1-0/",
@@ -89,8 +94,15 @@ else:
 s = stats(parquet, args.duckdb)
 meta["stats"] = s
 meta["flights_sha256"] = sha256(parquet)
-if not meta["source"]["partial"] and (s["flights"] < MIN_FLIGHTS or s["with_callsign"] < 0.5):
+if s["flights"] < BROKEN_FLIGHTS:
     print(f"refusing: {s}", file=sys.stderr)
     sys.exit(1)
+thin = s["flights"] < MIN_FLIGHTS or (s["with_callsign"] or 0) < MIN_CALLSIGN_SHARE
+if not args.refresh and thin and not meta["source"]["partial"]:
+    meta["source"]["partial"] = True
+    meta["source"]["note"] = (
+        f"Thin release: {s['flights']:,} flights, {s['with_callsign'] or 0:.0%} with a callsign; "
+        "adsb.lol's archive for this day is incomplete"
+    )
 json.dump(meta, open(f"{args.dir}/meta.json", "w"), indent=1)
 print(json.dumps(s))
