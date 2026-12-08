@@ -23,6 +23,7 @@ import math
 import os
 import sys
 import tarfile
+import zlib
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 
@@ -566,17 +567,20 @@ def start_worker(day, parts, ref):
 
 
 def index_batch(batch):
-    """Rows for a batch of (trace bytes, offset, size), as NDJSON lines."""
-    aircraft = 0
+    """Rows for a batch of (trace bytes, offset, size), as NDJSON lines, and
+    how many traces were read and how many couldn't be (damaged in the
+    archive)."""
+    aircraft = skipped = 0
     lines = []
     for raw, offset, size in batch:
         try:
             data = json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
-        except (OSError, ValueError):
+        except (OSError, ValueError, EOFError, zlib.error):
+            skipped += 1
             continue
         aircraft += 1
         lines.extend(json.dumps(row, separators=(",", ":")) + "\n" for row in WORKER_DAY.flights(data, offset, size))
-    return aircraft, lines
+    return aircraft, skipped, lines
 
 
 def batches(tar, size=200):
@@ -601,14 +605,15 @@ def main():
     args = ap.parse_args()
     parts = json.load(open(args.parts))
     out = sys.stdout
-    aircraft = flights = 0
+    aircraft = flights = skipped = 0
     reported = 0
 
     def take(result):
-        nonlocal aircraft, flights, reported
-        n, lines = result
+        nonlocal aircraft, flights, skipped, reported
+        n, unreadable, lines = result
         out.writelines(lines)
         aircraft += n
+        skipped += unreadable
         flights += len(lines)
         if aircraft - reported >= 10000:
             reported = aircraft
@@ -630,6 +635,8 @@ def main():
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)
             raise
+    if skipped:
+        print(f"skipped {skipped} traces that couldn't be decompressed", file=sys.stderr, flush=True)
     print(f"done: {aircraft} aircraft, {flights} flights", file=sys.stderr, flush=True)
 
 

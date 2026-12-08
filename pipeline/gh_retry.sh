@@ -2,8 +2,9 @@
 #
 # gh_retry.sh ARGS… — `gh ARGS…`, waiting out GitHub's API rate limits for up
 # to an hour instead of failing: until the hourly limit resets, or with a
-# growing, jittered pause for the secondary limits on bursts of writes. Only
-# the successful attempt's output reaches stdout.
+# growing, jittered pause for the secondary limits on bursts of writes. A
+# server error (HTTP 5xx) is retried up to four times. Only the successful
+# attempt's output reaches stdout.
 #
 # `gh release` reports a throttled lookup of a release as "release not found",
 # so that error is retried when the tag does exist.
@@ -24,12 +25,19 @@ throttled() {
 
 waited=0
 tries=0
+server_errors=0
 while true; do
   gh "$@" >"$out" 2>"$err"
   code=$?
   if [ "$code" = 0 ]; then
     cat "$out"
     exit 0
+  fi
+  if grep -qE "HTTP 5[0-9][0-9]" "$err" && [ "$server_errors" -lt 4 ]; then
+    server_errors=$((server_errors + 1))
+    echo "GitHub server error; retrying in $((server_errors * 15))s" >&2
+    sleep $((server_errors * 15))
+    continue
   fi
   if ! throttled "$@" || [ "$waited" -ge 3600 ]; then
     cat "$err" >&2
