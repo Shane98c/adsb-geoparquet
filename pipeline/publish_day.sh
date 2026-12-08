@@ -7,8 +7,8 @@
 # record those digests. complete.jq counts a day as published only from that
 # point, so an interrupted publish is redone on the next run.
 #
-# Env: GH_TOKEN, GITHUB_REPOSITORY; for R2, R2_BUCKET, CLOUDFLARE_API_TOKEN,
-# CLOUDFLARE_ACCOUNT_ID, WRANGLER_VERSION.
+# Env: GH_TOKEN, GITHUB_REPOSITORY; for R2, R2_BUCKET, CLOUDFLARE_ACCOUNT_ID,
+# R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY.
 
 set -euo pipefail
 
@@ -29,7 +29,7 @@ fi
 
 if [ -n "${R2_BUCKET:-}" ]; then
   for f in flights.parquet meta.json; do
-    npx -y "wrangler@$WRANGLER_VERSION" r2 object put "$R2_BUCKET/flights/date=$DAY/$f" --file "$DIR/$f" --remote >/dev/null
+    "$HERE/r2_put.sh" "$DIR/$f" "flights/date=$DAY/$f"
   done
 fi
 

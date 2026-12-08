@@ -5,8 +5,8 @@
 # at most two days on disk, and republish each day whose file changed: its
 # stats are refreshed (meta.py --refresh) and publish_day.sh publishes it.
 #
-# Env: GH_TOKEN, GITHUB_REPOSITORY; for R2, R2_BUCKET, CLOUDFLARE_API_TOKEN,
-# CLOUDFLARE_ACCOUNT_ID, WRANGLER_VERSION.
+# Env: GH_TOKEN, GITHUB_REPOSITORY; for R2, R2_BUCKET, CLOUDFLARE_ACCOUNT_ID,
+# R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY.
 
 set -euo pipefail
 
