@@ -195,6 +195,24 @@ bucket before its GitHub release is finished.
 `python3 -m unittest discover -s tests` runs the regression tests, which the
 workflow runs before building.
 
+## Related datasets
+
+Two other open datasets are built from the same adsb.lol archive, and each is
+the better choice for some uses:
+
+- [AeroWhere Flight Tracks](https://source.coop/root-geospatial/flight-tracks)
+  (Root Geospatial, ODbL): track segments over the contiguous United States,
+  partitioned by map tile and day, with height above ground from USGS
+  elevation data. Use it for queries over an area across many days.
+- [aircraft-flight-schedules](https://github.com/MrAirspace/aircraft-flight-schedules)
+  (MrAirspace, ODbL): one row per flight with origin and destination
+  airports, published quarterly from 2024, with detailed airliner types. Use
+  it for large aggregate studies.
+
+This dataset adds, for each flight, a timed path, airports marked with how
+they were found, flights joined across midnight, and a pointer to the full
+trace, worldwide from February 2023 and updated daily.
+
 ## Licence and credits
 
 The data is licensed under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
