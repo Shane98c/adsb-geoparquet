@@ -62,8 +62,18 @@ The line columns (`geometry`, `line_times`, `line_alt_ft`, `line_unseen`) are ab
 of each file. Parquet is read by column, so a query that doesn't select them
 doesn't download them, over HTTP or locally.
 
-GitHub's release downloads don't send CORS headers, so a web page running in a
-browser can't read these files. Read them from a server instead.
+### From a browser
+
+GitHub's release downloads don't send CORS headers, so a web page can't read
+them. The same files are mirrored at `https://adsb.flyovercountry.app`, which
+any page can read, with range requests, from DuckDB-Wasm or `fetch`:
+
+- `https://adsb.flyovercountry.app/flights/date=2026-11-22/flights.parquet`
+- `https://adsb.flyovercountry.app/flights/date=2026-11-22/meta.json`
+- `https://adsb.flyovercountry.app/manifest.json`, which lists each day's
+  mirror URLs under `mirror`.
+
+The mirror uses the same `date=…` folders as the download example above.
 
 ## Splitting flights and finding airports
 

@@ -16,6 +16,8 @@
 # R2_BUCKET. Each day goes to
 # r2://$R2_BUCKET/flights/date=YYYY-MM-DD/ before its GitHub release is
 # finished, so a finished release means both copies are up.
+# Repository variable R2_PUBLIC_URL, the bucket's public custom domain, adds
+# each day's mirror URLs to manifest.json.
 name: build
 
 on:
@@ -172,6 +174,7 @@ jobs:
       - name: Write manifest.json
         env:
           GH_TOKEN: ${{ github.token }}
+          MIRROR_URL: ${{ vars.R2_PUBLIC_URL }}
         run: |
           set -o pipefail
           pipeline/gh_retry.sh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | $(cat pipeline/complete.jq)" |
