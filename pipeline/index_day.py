@@ -21,6 +21,7 @@ import gzip
 import json
 import math
 import os
+import re
 import sys
 import tarfile
 import zlib
@@ -44,6 +45,13 @@ LOW_FT = 5000  # an airborne point this low is near an airport
 GAP_S = 900
 STOPPED_SHARE = 0.5
 CLIMB_FPM = 300
+# A callsign that changes across a gap this long marks a landing out of view
+# even where the aircraft was seen level on both sides of it, if the ground it
+# covered is under STOPPED_SHARE of its cruise speed. Each callsign counts only
+# when this many points carry it, since single values can be garbled.
+CALLSIGN_GAP_S = 1800
+CALLSIGN_MIN_POINTS = 2
+AIRLINE_CALLSIGN = re.compile(r"[A-Z]{3}[0-9][0-9A-Z]{0,3}")
 # A ground fix ends the flight before it as a landing only this soon after its
 # last airborne point and this near it; later or further, the flight was lost.
 LANDED_WITHIN_S = 900
@@ -212,6 +220,63 @@ def wkt(parts):
     return "MULTILINESTRING(" + ",".join(ring(p) for p in parts) + ")"
 
 
+def callsigns_of(points):
+    """The airline callsigns that enough of these points carry, by count."""
+    calls = Counter()
+    for _, p in points:
+        cs = (p[8].get("flight") or "").strip() if len(p) > 8 and isinstance(p[8], dict) else ""
+        if AIRLINE_CALLSIGN.fullmatch(cs):
+            calls[cs] += 1
+    return Counter({cs: n for cs, n in calls.items() if n >= CALLSIGN_MIN_POINTS})
+
+
+def split_on_callsign(leg):
+    """The flights in a leg, cut at each long gap that hid a landing by the
+    change of callsign across it (CALLSIGN_GAP_S). Callsigns are compared
+    between one long gap and the next, so a later flight's never stands in for
+    the one just after the gap."""
+    points = leg["points"]
+    air = [k for k, (_, p) in enumerate(points) if isinstance(p[3], (int, float))]
+    gaps = [(a, b) for a, b in zip(air, air[1:]) if points[b][0] - points[a][0] > CALLSIGN_GAP_S]
+    if not gaps:
+        return [leg]
+    speeds = [p[4] for _, p in points if isinstance(p[4], (int, float)) and p[4] > 0]
+    if not speeds:
+        return [leg]
+    cruise_kmh = percentile(speeds, 0.5) * 1.852
+    edges = [0, *(b for _, b in gaps), len(points)]
+    seen = [callsigns_of(points[i:j]) for i, j in zip(edges, edges[1:])]
+    cuts = []
+    known = seen[0]
+    for n, (a, b) in enumerate(gaps):
+        after = seen[n + 1]
+        (ta, pa), (tb, pb) = points[a], points[b]
+        slow = km_between(pa[1], pa[2], pb[1], pb[2]) / ((tb - ta) / 3600) < STOPPED_SHARE * cruise_kmh
+        if known and after and not known & after and slow:
+            cuts.append(b)
+            known = after
+        else:
+            known = known | after
+    if not cuts:
+        return [leg]
+    flights = []
+    bounds = [0, *cuts, len(points)]
+    for n, (i, j) in enumerate(zip(bounds, bounds[1:])):
+        final = n == len(cuts)
+        own = points[i:j]
+        flights.append(
+            {
+                "points": own,
+                "last_air": next(tp for tp in reversed(own) if isinstance(tp[1][3], (int, float))),
+                "left": None if n else leg["left"],
+                "start": "callsign_change" if n else leg["start"],
+                "landed": leg["landed"] if final else None,
+                "end": leg["end"] if final else "callsign_change",
+            }
+        )
+    return flights
+
+
 def percentile(values, q):
     if not values:
         return None
@@ -288,6 +353,7 @@ class Day:
             leg["last_air"] = (t, p)
         if leg:
             legs.append(leg)
+        legs = [part for l in legs if l.get("last_air") for part in split_on_callsign(l)]
         legs = [l for l in legs if l.get("last_air") and l["last_air"][0] - next(t for t, p in l["points"] if isinstance(p[3], (int, float))) >= MIN_AIRBORNE_S]
         part, part_offset, spans = self.locate(offset, size)
         rows = [r for r in (self.row(data, hex_, l) for l in legs) if r]

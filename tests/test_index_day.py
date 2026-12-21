@@ -25,6 +25,11 @@ def point(t, lat, lon, alt, gs=450, vrate=0):
     return [t, lat, lon, alt, gs, 90.0, 0, vrate, None, "adsb_icao", alt if isinstance(alt, int) else None]
 
 
+def called(points, callsign):
+    """The points with a callsign on every fourth, as readsb writes details."""
+    return [p[:8] + [{"flight": f"{callsign:<8}"} if k % 4 == 0 else None] + p[9:] for k, p in enumerate(points)]
+
+
 def flights(points):
     day = index_day.Day("2026-11-22", [{"name": "x.tar.aa", "size": 10**10}], NoAirports(), {}, {})
     return list(day.flights({"icao": "abc123", "timestamp": DAY_START, "trace": points}, 0, 100))
@@ -58,6 +63,53 @@ class Splitting(unittest.TestCase):
         before = cruise(36000, 39600, 50.0, -50.0)
         after = cruise(39600 + 7200, 39600 + 10800, 50.0, before[-1][2] + 7200 * 0.23 / 85.0)
         self.assertEqual(len(flights(before + after)), 1)
+
+    def out_and_back(self, back, gap_s=9600, drift=0.5):
+        """A cruise out of coverage and `back`, first seen again `drift`
+        degrees east of where the first was lost."""
+        out = called(cruise(36000, 39600, 20.0, -110.0), "MAS748")
+        t = 39600 + gap_s
+        return out + called(cruise(t, t + 3600, 20.0, out[-1][2] + drift), back)
+
+    def test_out_and_back_seen_only_at_cruise_splits_on_the_callsign(self):
+        points = self.out_and_back("MAS749")
+        rows = flights(points)
+        self.assertEqual([r["callsign"] for r in rows], ["MAS748", "MAS749"])
+        self.assertEqual(rows[0]["end_reason"], "callsign_change")
+        self.assertEqual(rows[1]["start_reason"], "callsign_change")
+        self.assertEqual(sum(r["points"] for r in rows), len(points))
+        self.assertEqual(rows[0]["flight_id"], f"abc123-{DAY_START + 36000}")
+        self.assertEqual([r["leg_index"] for r in rows], [0, 1])
+
+    def test_each_of_three_flights_out_of_coverage_is_its_own(self):
+        points = self.out_and_back("MAS749")
+        t = points[-1][0] + 7200
+        rows = flights(points + called(cruise(t, t + 3600, 20.0, points[-1][2]), "MAS750"))
+        self.assertEqual([r["callsign"] for r in rows], ["MAS748", "MAS749", "MAS750"])
+
+    def test_same_callsign_after_a_slow_gap_is_one_flight(self):
+        self.assertEqual(len(flights(self.out_and_back("MAS748"))), 1)
+
+    def test_callsign_change_over_an_ocean_at_speed_is_one_flight(self):
+        self.assertEqual(len(flights(self.out_and_back("MAS749", drift=9600 * 0.23 / 85.0))), 1)
+
+    def test_callsign_change_in_coverage_is_one_flight(self):
+        points = called(cruise(36000, 38000, 20.0, -110.0), "MAS748")
+        points += called(cruise(38000, 40000, 20.0, points[-1][2]), "MAS749")
+        self.assertEqual(len(flights(points)), 1)
+
+    def test_garbled_callsigns_do_not_split(self):
+        # One stray airline callsign, and a repeated one no airline would use.
+        points = self.out_and_back("MAS748")
+        for k, p in enumerate(points[125:]):
+            p[8] = {"flight": "QX5"} if k % 4 == 0 else None
+        points[130][8] = {"flight": "MAS749"}
+        self.assertEqual(len(flights(points)), 1)
+
+    def test_landing_after_a_callsign_split_belongs_to_the_last_flight(self):
+        points = self.out_and_back("MAS749")
+        points.append(point(points[-1][0] + 60, 20.0, points[-1][2] + 0.01, "ground", gs=0))
+        self.assertEqual([r["end_reason"] for r in flights(points)], ["callsign_change", "ground"])
 
     def test_stale_ground_fix_does_not_mark_the_start(self):
         ground = [point(36000, 20.0, -110.0, "ground", gs=0)]

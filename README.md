@@ -85,6 +85,7 @@ receivers' messages.
 - `new_leg_flag`: readsb flagged the point as the start of a new flight.
 - `gap_low`: a gap of over 15 minutes with the aircraft below 5,000 ft at both ends, taken as a landing out of view of receivers.
 - `gap_stopped`: a gap of over 15 minutes in which the aircraft covered less than half the distance its recent speed would give, while low or descending before the gap and climbing after it, so it must have been on the ground out of view. An aircraft that keeps flying out of coverage covers about that distance and stays one flight.
+- `callsign_change`: a gap of over 30 minutes with one airline callsign before it and another after it, in which the aircraft covered less than half the distance its cruise speed would give. This is how an out-and-back flown beyond coverage is told apart when the aircraft was only seen at cruise.
 - `day_edge`: 00:00 UTC, where the day's file ends.
 - `appeared` or `lost`: coverage began or ended while the aircraft was in the air.
 
