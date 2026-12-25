@@ -4,8 +4,9 @@
 # from adsb.lol's globe_history release for DAY (YYYY-MM-DD). The archive
 # streams straight through; only the flights table touches disk.
 #
-# Exit codes: 0 built; 10 adsb.lol has no release for DAY; 3 GitHub could not
-# be reached reliably (retry later); anything else, a failed build.
+# Exit codes: 0 built; 10 adsb.lol has no finished release for DAY (retry
+# later); 3 GitHub could not be reached reliably (retry later); anything else,
+# a failed build.
 #
 # Env: GH_TOKEN (optional; raises GitHub's API rate limit), REF (reference
 # tables folder; fetched when missing), ARCHIVE_DIR (read archive parts
@@ -71,14 +72,23 @@ fi
 # prod-0 is 174 KB) or cover only part of the day. An MLAT-only release is all there is for some days (2026-05-06): it is built,
 # and meta.json marks it partial. A day's release can sit in the next year's
 # repo.
+#
+# staging-0 and mlatonly-0 often finish before prod-0, so until STANDIN_HOURS
+# after the day ends only prod-0 will do, and a prod-0 still being uploaded is
+# waited for however late it is.
 MIN_BYTES=$((50 * 1024 * 1024))
+STANDIN_HOURS=5
+instances="prod-0"
+hours=$("$PYTHON" -c 'import datetime as d, sys; end = d.datetime.fromisoformat(sys.argv[1] + "T00:00:00+00:00") + d.timedelta(days=1); print((d.datetime.now(d.timezone.utc) - end) // d.timedelta(hours=1))' "$DAY")
+[ "$hours" -lt "$STANDIN_HOURS" ] || instances="prod-0 prod-1 prod-0tmp staging-0 staging-1 staging-0tmp test-0 test-1 mlatonly-0"
 release=""
-best=-1
-for instance in prod-0 prod-1 prod-0tmp staging-0 staging-1 staging-0tmp test-0 test-1 mlatonly-0; do
+best=0
+for instance in $instances; do
   tag="v${DAY//-/.}-planes-readsb-$instance"
   for repo_year in "${DAY:0:4}" $((${DAY:0:4} + 1)); do
     api "repos/adsblol/globe_history_$repo_year/releases/tags/$tag" || continue
     bytes=$("$PYTHON" "$HERE/release_parts.py" "$OUT/release.json" --bytes)
+    if [ "$instance" = prod-0 ] && [ "$bytes" = 0 ]; then echo "$tag is still being uploaded" >&2; exit 10; fi
     if [ "$bytes" -gt "$best" ]; then
       best=$bytes
       release="$tag"
@@ -89,7 +99,8 @@ for instance in prod-0 prod-1 prod-0tmp staging-0 staging-1 staging-0tmp test-0 
     break
   done
 done
-[ -n "$release" ] || { echo "no release for $DAY" >&2; exit 10; }
+[ -n "$release" ] || { echo "no finished release for $DAY" >&2; exit 10; }
+if [ "$best" -lt "$MIN_BYTES" ] && [ "$hours" -lt "$STANDIN_HOURS" ]; then echo "$release has only $best bytes; waiting for a fuller release" >&2; exit 10; fi
 [ "$best" -ge "$MIN_BYTES" ] || echo "only small releases for $DAY; using $release ($best bytes)" >&2
 
 "$PYTHON" "$HERE/release_parts.py" "$OUT/best.json" "$OUT/parts.json"

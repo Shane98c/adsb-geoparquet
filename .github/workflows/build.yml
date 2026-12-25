@@ -3,10 +3,11 @@
 # flights across midnight with the neighbouring days, then refreshes
 # manifest.json on the `manifest` release.
 #
-# Daily: the last 7 days, so a day that failed or was missing upstream is
-# retried. Backfill: dispatch with from/to (at most 100 days a run). A day is
-# done once publish_day.sh has finished it (pipeline/complete.jq); other days
-# are (re)built, and `force` rebuilds done days too. The stitch runs over the
+# Twice a night: the last 7 days, so a day that failed, was missing upstream
+# or was still uploading there is retried, first by the second run. Backfill:
+# dispatch with from/to (at most 100 days a run). A day is done once
+# publish_day.sh has finished it (pipeline/complete.jq); other days are
+# (re)built, and `force` rebuilds done days too. The stitch runs over the
 # whole requested range every time, so a rerun repairs a failed stitch. Runs
 # queue on one `publish` group and never overlap.
 #
@@ -22,7 +23,10 @@ name: build
 
 on:
   schedule:
-    - cron: "30 5 * * *" # adsb.lol publishes the previous day around 03:30 UTC
+    # adsb.lol's prod-0 upload of the previous day usually ends between 03:25
+    # and 03:42 UTC. The later run builds a day the first one found unfinished.
+    - cron: "47 3 * * *"
+    - cron: "30 5 * * *"
   workflow_dispatch:
     inputs:
       from:
@@ -124,7 +128,7 @@ jobs:
           pipeline/build_day.sh "$DAY" "$RUNNER_TEMP/out"
           code=$?
           set -e
-          if [ "$code" = 10 ]; then echo "built=false" >>"$GITHUB_OUTPUT"; echo "::notice::no adsb.lol release for $DAY"; exit 0; fi
+          if [ "$code" = 10 ]; then echo "built=false" >>"$GITHUB_OUTPUT"; echo "::notice::no finished adsb.lol release for $DAY"; exit 0; fi
           [ "$code" = 0 ] || exit "$code"
           echo "built=true" >>"$GITHUB_OUTPUT"
       - name: Publish

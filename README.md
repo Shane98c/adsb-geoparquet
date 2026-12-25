@@ -172,7 +172,7 @@ on `departure_time` skips the groups outside its range.
 - Airports and flight numbers are inferred and will sometimes be wrong or missing.
 - `scheduled_route` is the callsign's schedule as of the build, which may differ from the schedule on the day.
 - adsb.lol's archive starts on 16 February 2023, with test releases at first, and coverage grew through 2023.
-- Each day is built from adsb.lol's production release, or its staging or test release where there's no production one; `meta.json` names the release. A day with only an MLAT-only release (aircraft located by multilateration, without their own position reports) is built from that, with `source.partial` set in its `meta.json`. So is a day whose release is much thinner than usual (under 5,000 flights, or under half of them with a callsign), as on 2026-05-05 when adsb.lol's archive was incomplete; `source.note` says why. Builds with fewer than 1,000 flights are refused as broken.
+- Each day is built from adsb.lol's production release, or its staging or test release where there's no production one; `meta.json` names the release. A day with only an MLAT-only release (aircraft located by multilateration, without their own position reports) is built from that, with `source.partial` set in its `meta.json`. So is a day whose release is much thinner than usual (under 5,000 flights, or under half of them with a callsign), as on 2026-05-05, or has a gap in it (a half hour with under a fifth of the day's average departures), as on 2026-12-18, when the archive stops short of midnight; `source.note` says why. Builds with fewer than 1,000 flights are refused as broken.
 - The dataset includes every aircraft adsb.lol publishes, including those on the FAA's LADD list or using Privacy ICAO Addresses, flagged by `ladd` and `pia`. Filter on those columns if your use should leave them out.
 
 ## Build it yourself
@@ -182,17 +182,21 @@ extension on first use) and `curl`.
 `pipeline/build_day.sh 2026-11-22 out/` streams the day's release through
 `pipeline/index_day.py` (standard-library Python) into
 `pipeline/to_parquet.sql`. Then `pipeline/meta.py` writes `meta.json`,
-marking a thin day partial (fewer than 5,000 flights, or under half with a
-callsign) and refusing a build with fewer than 1,000 flights as broken. The traces are parsed on every CPU core; a day takes about 2
+marking a day partial when it is thin (fewer than 5,000 flights, or under half
+with a callsign) or has a gap (a half hour with under a fifth of its average
+departures), and refusing a build with fewer than 1,000 flights as broken. The traces are parsed on every CPU core; a day takes about 2
 minutes on a 4-core machine plus the time to download its ~4 GB archive. The
 archive is downloaded one part at a time (resuming dropped connections) and
 streamed into the parser, so a build needs about 3 GB of disk. Once two neighbouring days are built,
 `pipeline/stitch.py A/flights.parquet B/flights.parquet`, with A the earlier
 day, joins their flights across midnight.
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml) runs daily over
-the last 7 days, so a failed or late day is retried, and on demand for
-backfills of up to 100 days a run. Each new day costs about 20 GitHub API
+[`.github/workflows/build.yml`](.github/workflows/build.yml) runs twice a
+night, at 03:47 and 05:30 UTC, over the last 7 days, and on demand for
+backfills of up to 100 days a run. adsb.lol's production upload of a day
+usually ends by about 03:42 UTC, and the first run builds the day then. An
+upload still under way is left alone, and until 05:00 UTC so is a day with no
+production release; the 05:30 run, or the next night's, builds it. Each new day costs about 20 GitHub API
 calls, about 10 of them writes, so GitHub's rate limits (1,000 calls an hour
 for the workflow token, and about 500 writes an hour) hold a backfill to
 roughly 45 days an hour; the scripts wait out the limits rather than fail.
